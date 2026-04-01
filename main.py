@@ -23,6 +23,7 @@ import numpy as np
 from tqdm import tqdm
 import faiss
 
+import bevplace_dataset
 import kitti_dataset
 import nclt_dataset 
 
@@ -31,6 +32,15 @@ import nclt_dataset
 def get_args():
     parser = argparse.ArgumentParser(description='BEVPlace++')
     parser.add_argument('--mode', type=str, default='test', help='Mode', choices=['train', 'test'])
+    parser.add_argument('--dataset', type=str, default='bevplace',
+            help='Dataset preset to use.', choices=['bevplace', 'kitti_nclt'])
+    parser.add_argument('--dataRoot', type=str,
+            default=os.path.abspath(join(os.path.dirname(__file__), '..', 'data')),
+            help='Root directory of the custom BEVPlace data.')
+    parser.add_argument('--tablesRoot', type=str, default='',
+            help='Directory containing database/query/label CSV tables.')
+    parser.add_argument('--numNeg', type=int, default=4,
+            help='Number of negatives per query for the custom BEVPlace dataset.')
     
     parser.add_argument('--batchSize', type=int, default=4, 
             help='Number of triplets (query, pos, negs). Each triplet consists of 12 images.')
@@ -57,6 +67,11 @@ def get_args():
     
 
     opt = parser.parse_args()
+    opt.dataRoot = os.path.abspath(opt.dataRoot)
+    if opt.tablesRoot == '':
+        opt.tablesRoot = join(opt.dataRoot, 'bevplace_tables')
+    else:
+        opt.tablesRoot = os.path.abspath(opt.tablesRoot)
     return opt
 
 class TripletLoss(nn.Module):
@@ -72,11 +87,21 @@ class TripletLoss(nn.Module):
         loss = F.relu(pos_dist-neg_dist + self.margin)
         return loss#.mean()
 
-def train_epoch(epoch, model, train_set):
+
+def _extract_query_batch(batch):
+    if batch is None:
+        return None, None
+    if isinstance(batch, (list, tuple)):
+        if len(batch) == 2:
+            return batch[0], batch[1]
+        if len(batch) >= 4:
+            return batch[0], batch[3]
+    raise ValueError('Unexpected batch format while extracting query tensors.')
+
+
+def train_epoch(epoch, model, train_set, collate_fn, cache_set=None):
     
     epoch_loss = 0
-
-    n_batches = (len(train_set) + opt.batchSize - 1) // opt.batchSize
 
     criterion = TripletLoss().to(device)
     
@@ -87,32 +112,45 @@ def train_epoch(epoch, model, train_set):
     if epoch>=0:
         print('====> Building Cache for Hard Mining')
         train_set.mining=False
+        if not exists(opt.cachePath):
+            makedirs(opt.cachePath)
         train_set.cache = join(opt.cachePath, 'train_feat_cache.hdf5')
+
+        cache_dataset = cache_set if cache_set is not None else train_set
+        cache_collate_fn = None if cache_set is not None else collate_fn
+
         with h5py.File(train_set.cache, mode='w') as h5: 
             pool_size = model.global_feat_dim
 
             h5feat = h5.create_dataset("features", 
-                    [len(train_set), pool_size], 
+                    [len(cache_dataset), pool_size], 
                     dtype=np.float32)
-            training_data_loader = DataLoader(dataset=train_set, num_workers=opt.threads, 
-                batch_size=opt.batchSize, shuffle=False, 
-                collate_fn=kitti_dataset.collate_fn)
+            training_data_loader = DataLoader(dataset=cache_dataset, num_workers=opt.threads, 
+                batch_size=opt.cacheBatchSize, shuffle=False, 
+                collate_fn=cache_collate_fn)
             with torch.no_grad():
-                for iteration, (query, positives, negatives, indices) in enumerate(training_data_loader, 1):
-                    
+                for iteration, batch in enumerate(training_data_loader, 1):
+                    query, indices = _extract_query_batch(batch)
+                    if query is None:
+                        continue
                     query = query.to(device)
                     _, _, global_descs = model(query)
-                    h5feat[indices, :] = global_descs.detach().cpu().numpy()
+                    h5feat[np.asarray(indices, dtype=np.int64), :] = global_descs.detach().cpu().numpy()
         train_set.mining=True
         train_set.refreshCache()
         
     training_data_loader = DataLoader(dataset=train_set, num_workers=opt.threads, 
                 batch_size=opt.batchSize, shuffle=True, 
-                collate_fn=kitti_dataset.collate_fn)
+                collate_fn=collate_fn)
+    n_batches = max(1, len(training_data_loader))
     
     model.train()
+    effective_batches = 0
 
-    for iteration, (query, positives, negatives, indices) in enumerate(training_data_loader):
+    for iteration, (query, positives, negatives, indices) in enumerate(training_data_loader, 1):
+        if query is None:
+            continue
+        effective_batches += 1
 
         B, C, H, W = query.shape
         input = torch.cat([query, positives, negatives])
@@ -133,7 +171,7 @@ def train_epoch(epoch, model, train_set):
             max_loss = torch.max(criterion(global_descs_Q[i], global_descs_P[i], global_descs_N[num_negs*i:num_negs*(i+1)]))
             loss += max_loss
         
-        loss /= opt.batchSize
+        loss /= max(1, B)
         loss.backward()
         optimizer.step()
 
@@ -143,11 +181,11 @@ def train_epoch(epoch, model, train_set):
             print("==> Epoch[{}]({}/{}): Loss: {:.4f}".format(epoch, iteration, 
                 n_batches, batch_loss), flush=True)
             writer.add_scalar('Train/Loss', batch_loss, 
-                    ((epoch-1) * n_batches) + iteration)
+                    (epoch * n_batches) + iteration)
             
 
     optimizer.zero_grad()    
-    avg_loss = epoch_loss / n_batches
+    avg_loss = epoch_loss / max(1, effective_batches)
 
     print("===> Epoch {} Complete: Avg. Loss: {:.4f}".format(epoch, avg_loss), 
             flush=True)
@@ -158,7 +196,7 @@ def infer(eval_set, return_local_feats = False):
                 num_workers=opt.threads, batch_size=opt.cacheBatchSize, shuffle=False)
 
     model.eval()
-    model.to('cuda')
+    model.to(device)
     with torch.no_grad():
         
         all_global_descs = []
@@ -180,15 +218,16 @@ def testPCA(eval_set, epoch=0, write_tboard=False):
     # return recalls
 
 
-def getClusters(cluster_set):
+def getClusters(cluster_set, collate_fn=None):
     n_descriptors = 10000
     n_per_image = 25
     n_im = ceil(n_descriptors/n_per_image)
 
-    sampler = SubsetRandomSampler(np.random.choice(len(cluster_set), n_im, replace=False))
+    replace = len(cluster_set) < n_im
+    sampler = SubsetRandomSampler(np.random.choice(len(cluster_set), n_im, replace=replace))
     data_loader = DataLoader(dataset=cluster_set, 
                 num_workers=opt.threads, batch_size=opt.cacheBatchSize, shuffle=False, 
-                sampler=sampler)
+                sampler=sampler, collate_fn=collate_fn)
 
     if not exists(opt.cachePath):
         makedirs(opt.cachePath)
@@ -202,7 +241,10 @@ def getClusters(cluster_set):
                         [n_descriptors, 128], 
                         dtype=np.float32)
 
-            for iteration, (query, _, _, _) in enumerate(data_loader, 1):
+            for iteration, batch in enumerate(data_loader, 1):
+                query, _ = _extract_query_batch(batch)
+                if query is None:
+                    continue
                 query = query.to(device)
                 local_feat, _, _ = model(query)
                 local_feat = local_feat.view(query.size(0), 128, -1).permute(0, 2, 1)
@@ -238,19 +280,22 @@ def saveCheckpoint(state, is_best, model_out_path, filename='checkpoint.pth.tar'
 if __name__ == "__main__":
     opt = get_args()
 
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     random.seed(opt.seed)
     np.random.seed(opt.seed)
     torch.manual_seed(opt.seed)
-    torch.cuda.manual_seed(opt.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(opt.seed)
+        torch.cuda.manual_seed_all(opt.seed)
 
     print('===> Building model')
+    print('===> Using device:', device)
 
     from REIN import REIN
 
     model = REIN()
-    model = model.cuda()
+    model = model.to(device)
     
     # initialize netvlad with pre-trained or cluster
     if opt.load_from != '':
@@ -261,7 +306,7 @@ if __name__ == "__main__":
 
         if isfile(resume_ckpt):
             print("=> loading checkpoint '{}'".format(resume_ckpt))
-            checkpoint = torch.load(resume_ckpt, map_location=lambda storage, loc: storage)
+            checkpoint = torch.load(resume_ckpt, map_location=device)
             model.load_state_dict(checkpoint['state_dict'])
             model = model.to(device)
 
@@ -272,14 +317,22 @@ if __name__ == "__main__":
     else:
         initcache = join(opt.cachePath, 'desc_cen.hdf5')
         if not isfile(initcache):
-            train_set = kitti_dataset.TrainingDataset()
+            if opt.dataset == 'bevplace':
+                cluster_set = bevplace_dataset.DatabaseImageDataset(
+                    data_root=opt.dataRoot,
+                    tables_root=opt.tablesRoot,
+                )
+                cluster_collate_fn = None
+            else:
+                cluster_set = kitti_dataset.TrainingDataset()
+                cluster_collate_fn = kitti_dataset.collate_fn
             print('===> Calculating descriptors and clusters')
-            getClusters(train_set)
+            getClusters(cluster_set, collate_fn=cluster_collate_fn)
         with h5py.File(initcache, mode='r') as h5: 
             clsts = h5.get("centroids")[...]
             traindescs = h5.get("descriptors")[...]
             model.pooling.init_params(clsts, traindescs) 
-            model = model.cuda()
+            model = model.to(device)
 
     if opt.mode.lower() == 'train':
         # preparing tensorboard
@@ -300,11 +353,30 @@ if __name__ == "__main__":
 
         print('===> Loading dataset(s)')
 
-        train_set = kitti_dataset.TrainingDataset() 
-        val_set={}
-        for seq in ['00', '02', '05', '06']:   
-        # for seq in ['2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28','2012-11-16','2013-02-23']:
-            val_set[seq] = kitti_dataset.InferDataset(seq=seq)
+        if opt.dataset == 'bevplace':
+            train_set = bevplace_dataset.TrainingDataset(
+                data_root=opt.dataRoot,
+                tables_root=opt.tablesRoot,
+                num_neg=opt.numNeg,
+            )
+            cache_set = train_set.get_cache_dataset()
+            train_collate_fn = bevplace_dataset.collate_fn
+            val_db_set = bevplace_dataset.DatabaseImageDataset(
+                data_root=opt.dataRoot,
+                tables_root=opt.tablesRoot,
+            )
+            val_query_set = bevplace_dataset.QueryImageDataset(
+                data_root=opt.dataRoot,
+                tables_root=opt.tablesRoot,
+            )
+        else:
+            train_set = kitti_dataset.TrainingDataset() 
+            cache_set = None
+            train_collate_fn = kitti_dataset.collate_fn
+            val_set={}
+            for seq in ['00', '02', '05', '06']:   
+            # for seq in ['2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28','2012-11-16','2013-02-23']:
+                val_set[seq] = kitti_dataset.InferDataset(seq=seq)
 
         # initilize model weights
         optimizer = optim.Adam(filter(lambda p: p.requires_grad, 
@@ -317,36 +389,52 @@ if __name__ == "__main__":
 
         for epoch in range(opt.nEpochs):
             
-            train_epoch(epoch, model, train_set)
+            train_epoch(epoch, model, train_set, train_collate_fn, cache_set=cache_set)
             
             print('===> Testing')
-            recalls_kitti = []
-            for seq in ['00', '02', '05', '06','08']:
-                test_set = kitti_dataset.InferDataset(seq=seq)   
-                global_descs = infer(test_set)
-                recall_top1 = kitti_dataset.evaluateResults(seq, global_descs, None, test_set)
-                recalls_kitti.append(recall_top1)
+            if opt.dataset == 'bevplace':
+                db_descs = infer(val_db_set)
+                query_descs = infer(val_query_set)
+                recalls = bevplace_dataset.evaluate_results(db_descs, query_descs, val_query_set)
+                mean_recall = np.mean([recalls[1], recalls[5], recalls[10]])
 
-                writer.add_scalars('val', {'KITTI_'+seq: recall_top1}, epoch)
+                writer.add_scalars('val', {
+                    'BEVPlace_R1': recalls[1],
+                    'BEVPlace_R5': recalls[5],
+                    'BEVPlace_R10': recalls[10],
+                }, epoch)
 
-            eval_seq =  ['2012-01-15', '2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28', '2012-11-16', '2013-02-23']
-            eval_datasets = []
-            eval_global_descs = []
-            for seq in eval_seq:   
+                print('===> Recall@1 : %0.2f'%(recalls[1]*100))
+                print('===> Recall@5 : %0.2f'%(recalls[5]*100))
+                print('===> Recall@10: %0.2f'%(recalls[10]*100))
+            else:
+                recalls_kitti = []
+                for seq in ['00', '02', '05', '06','08']:
+                    test_set = kitti_dataset.InferDataset(seq=seq)   
+                    global_descs = infer(test_set)
+                    recall_top1 = kitti_dataset.evaluateResults(seq, global_descs, None, test_set)
+                    recalls_kitti.append(recall_top1)
 
-                test_set = nclt_dataset.InferDataset(seq=seq)   
-                global_descs = infer(test_set)
-                eval_global_descs.append(global_descs)
-                eval_datasets.append(test_set)
-            
-            recalls_nclt = nclt_dataset.evaluateResults(eval_global_descs, eval_datasets)# (q_descs, db_descs, q_dataset, db_dataset)
-            for ii in range(len(recalls_nclt)):
-                writer.add_scalars('val', {'NCLT_'+eval_seq[ii+1]: recalls_nclt[ii]}, epoch)
-            
-            mean_recall = np.mean(recalls_nclt)
+                    writer.add_scalars('val', {'KITTI_'+seq: recall_top1}, epoch)
 
-            print('===> Mean Recall on KITTI: %0.2f'%(np.mean(recalls_kitti)*100))
-            print('===> Mean Recall on NCLT : %0.2f'%(np.mean(recalls_nclt)*100))
+                eval_seq =  ['2012-01-15', '2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28', '2012-11-16', '2013-02-23']
+                eval_datasets = []
+                eval_global_descs = []
+                for seq in eval_seq:   
+
+                    test_set = nclt_dataset.InferDataset(seq=seq)   
+                    global_descs = infer(test_set)
+                    eval_global_descs.append(global_descs)
+                    eval_datasets.append(test_set)
+                
+                recalls_nclt = nclt_dataset.evaluateResults(eval_global_descs, eval_datasets)# (q_descs, db_descs, q_dataset, db_dataset)
+                for ii in range(len(recalls_nclt)):
+                    writer.add_scalars('val', {'NCLT_'+eval_seq[ii+1]: recalls_nclt[ii]}, epoch)
+                
+                mean_recall = np.mean(recalls_nclt)
+
+                print('===> Mean Recall on KITTI: %0.2f'%(np.mean(recalls_kitti)*100))
+                print('===> Mean Recall on NCLT : %0.2f'%(np.mean(recalls_nclt)*100))
 
             is_best = mean_recall > best_score 
             if is_best:   best_score = mean_recall
@@ -359,59 +447,79 @@ if __name__ == "__main__":
                     'optimizer' : optimizer.state_dict(),
             }, is_best, logdir)
 
-        print('===> Best Recall: %0.2f'%(mean_recall*100))
+        print('===> Best Recall: %0.2f'%(best_score*100))
         writer.close()
 
     elif opt.mode.lower() == 'test':
         print('===> Running evaluation step')
-        
-        recalls_kitti = []
-        print('====> Extracting Features of KITTI and calculating recalls')
-        eval_seq =  ['08']#, '02', '05', '06', '08']
+        if opt.dataset == 'bevplace':
+            print('====> Extracting Features of BEVPlace database and query sets')
+            database_set = bevplace_dataset.DatabaseImageDataset(
+                data_root=opt.dataRoot,
+                tables_root=opt.tablesRoot,
+            )
+            query_set = bevplace_dataset.QueryImageDataset(
+                data_root=opt.dataRoot,
+                tables_root=opt.tablesRoot,
+            )
 
-        for seq in eval_seq:   
-            if seq=='08':
-                test_set = kitti_dataset.InferDataset(seq=seq,sample_inteval=5)  #return a very large local feature mat could be very slow. sample the dataset to reduce ram and time cost
-                local_feats, global_descs = infer(test_set, return_local_feats=True)  
-                recall_top1, success_rate, mean_trans_err, mean_rot_err = kitti_dataset.evaluateResults(seq, global_descs, local_feats, test_set, "out_imgs/")
-            else:
-                test_set = kitti_dataset.InferDataset(seq=seq)  
-                recall_top1 = kitti_dataset.evaluateResults(seq, global_descs, local_feats, test_set)
-            recalls_kitti.append(recall_top1)
+            database_descs = infer(database_set)
+            query_descs = infer(query_set)
+            recalls = bevplace_dataset.evaluate_results(database_descs, query_descs, query_set)
 
-        mean_recall = np.mean(recalls_kitti)
-        print('\n################# Recall @ top 1 on KITTI ########################\n')
-        for ii in range(len(eval_seq)):
-            print('%s: %0.2f'%(eval_seq[ii], recalls_kitti[ii]*100))
+            print('\n################# Recall on BEVPlace ########################\n')
+            print('Recall@1 : %0.2f'%(recalls[1]*100))
+            print('Recall@5 : %0.2f'%(recalls[5]*100))
+            print('Recall@10: %0.2f'%(recalls[10]*100))
+            print('mean: %0.2f'%(np.mean([recalls[1], recalls[5], recalls[10]])*100))
+        else:
+            recalls_kitti = []
+            print('====> Extracting Features of KITTI and calculating recalls')
+            eval_seq =  ['08']#, '02', '05', '06', '08']
 
-        print('mean: %0.2f'%(mean_recall*100))
-        print('################# Global Loc Results on KITTI 08  ##################\n')
+            for seq in eval_seq:   
+                if seq=='08':
+                    test_set = kitti_dataset.InferDataset(seq=seq,sample_inteval=5)  #return a very large local feature mat could be very slow. sample the dataset to reduce ram and time cost
+                    local_feats, global_descs = infer(test_set, return_local_feats=True)  
+                    recall_top1, success_rate, mean_trans_err, mean_rot_err = kitti_dataset.evaluateResults(seq, global_descs, local_feats, test_set, "out_imgs/")
+                else:
+                    test_set = kitti_dataset.InferDataset(seq=seq)  
+                    recall_top1 = kitti_dataset.evaluateResults(seq, global_descs, local_feats, test_set)
+                recalls_kitti.append(recall_top1)
 
-        print('Success rate: %0.2f; Mean Trans. Err.: %0.2f; Mean Rot. Err.: %0.2f'%(success_rate*100, mean_trans_err, mean_rot_err))
+            mean_recall = np.mean(recalls_kitti)
+            print('\n################# Recall @ top 1 on KITTI ########################\n')
+            for ii in range(len(eval_seq)):
+                print('%s: %0.2f'%(eval_seq[ii], recalls_kitti[ii]*100))
 
-        
-        print('\n')
+            print('mean: %0.2f'%(mean_recall*100))
+            print('################# Global Loc Results on KITTI 08  ##################\n')
 
+            print('Success rate: %0.2f; Mean Trans. Err.: %0.2f; Mean Rot. Err.: %0.2f'%(success_rate*100, mean_trans_err, mean_rot_err))
 
-        print('====> Extracting Features of NCLT and calculating recalls')
-        eval_seq =  ['2012-01-15', '2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28', '2012-11-16', '2013-02-23']
-        eval_datasets = []
-        eval_global_descs = []
-        for seq in eval_seq:   
-
-            test_set = nclt_dataset.InferDataset(seq=seq)   
-            global_descs = infer(test_set)
-            eval_global_descs.append(global_descs)
-            eval_datasets.append(test_set)
-        
-        recalls_nclt = nclt_dataset.evaluateResults(eval_global_descs, eval_datasets)# (q_descs, db_descs, q_dataset, db_dataset)
-
-        print('\n################# Recall @ top 1 on NCLT ########################\n')
-        mean_recall = np.mean(recalls_nclt)
+            
+            print('\n')
 
 
-        for ii in range(len(eval_seq[1:])):
-            print('%s: %0.2f'%(eval_seq[ii+1], recalls_nclt[ii]*100))
-        
-        print('mean: %0.2f'%(mean_recall*100))
+            print('====> Extracting Features of NCLT and calculating recalls')
+            eval_seq =  ['2012-01-15', '2012-02-04', '2012-03-17', '2012-06-15', '2012-09-28', '2012-11-16', '2013-02-23']
+            eval_datasets = []
+            eval_global_descs = []
+            for seq in eval_seq:   
+
+                test_set = nclt_dataset.InferDataset(seq=seq)   
+                global_descs = infer(test_set)
+                eval_global_descs.append(global_descs)
+                eval_datasets.append(test_set)
+            
+            recalls_nclt = nclt_dataset.evaluateResults(eval_global_descs, eval_datasets)# (q_descs, db_descs, q_dataset, db_dataset)
+
+            print('\n################# Recall @ top 1 on NCLT ########################\n')
+            mean_recall = np.mean(recalls_nclt)
+
+
+            for ii in range(len(eval_seq[1:])):
+                print('%s: %0.2f'%(eval_seq[ii+1], recalls_nclt[ii]*100))
+            
+            print('mean: %0.2f'%(mean_recall*100))
 

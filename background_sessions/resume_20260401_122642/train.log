@@ -1,0 +1,16 @@
+===> Building model
+===> Using device: cuda
+/root/miniconda3/envs/bevplace2/lib/python3.10/site-packages/torchvision/models/_utils.py:208: UserWarning: The parameter 'pretrained' is deprecated since 0.13 and may be removed in the future, please use 'weights' instead.
+  warnings.warn(
+/root/miniconda3/envs/bevplace2/lib/python3.10/site-packages/torchvision/models/_utils.py:223: UserWarning: Arguments other than a weight enum or `None` for 'weights' are deprecated since 0.13 and may be removed in the future. The current behavior is equivalent to passing `weights=ResNet34_Weights.IMAGENET1K_V1`. You can also use `weights=ResNet34_Weights.DEFAULT` to get the most up-to-date weights.
+  warnings.warn(msg)
+=> loading checkpoint '/root/grad_ws/BEVPlace2/runs/Apr01_11-49-13/checkpoint.pth.tar'
+=> loaded checkpoint '/root/grad_ws/BEVPlace2/runs/Apr01_11-49-13/checkpoint.pth.tar' (epoch 9)
+===> Saving state to: ./runs/Apr01_12-26-45
+===> Loading dataset(s)
+====> Building Cache for Hard Mining
+==> Epoch[0](50/597): Loss: 0.2533
+==> Epoch[0](100/597): Loss: 0.2064
+==> Epoch[0](150/597): Loss: 0.2919
+==> Epoch[0](200/597): Loss: 0.2772
+==> Epoch[0](250/597): Loss: 0.3695
